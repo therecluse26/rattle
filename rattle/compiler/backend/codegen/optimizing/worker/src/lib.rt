@@ -59,6 +59,11 @@ impl Worker {
         self.profile = profile;
     }
 
+    /// Only for a program with a verdict: the code has no test that a false proof would fail.
+    pub fn trust_proofs(&mut self) {
+        self.options.trusts_proofs = true;
+    }
+
     /// What the first of them follows.
     pub fn profile_of(workers: &[Worker]) -> Arc<Profile> {
         match workers.first() {

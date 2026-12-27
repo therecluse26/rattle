@@ -184,7 +184,14 @@ pub fn tidy_graph(f: &mut Func, spare: &mut Func, s: &mut Scratch)
     ensures { Stepped f.old f.new spare.new s.new × Fresh f.new s.new }
 {
     if !s.stopped {
-        tidy::tidy(f, spare, &mut s.analyses.graph, &mut s.tidy, &mut s.origins);
+        tidy::tidy(
+            f,
+            spare,
+            &mut s.analyses.graph,
+            &mut s.tidy,
+            &mut s.origins,
+            s.drops_traps,
+        );
         keep_if_copied(f, spare, s);
         s.analyses.update(f);
     }
@@ -266,6 +273,7 @@ pub fn tidy_and_drop(f: &mut Func, spare: &mut Func, s: &mut Scratch, parts_exit
     requires { Ready_ f.old spare.old s.old }
     ensures { Stepped f.old f.new spare.new s.new }
 {
+    s.drops_traps = s.trusts_proofs;
     tidy_graph(f, spare, s);
     ladders::join_late(f, spare, s);
     part_returns(f, spare, s);

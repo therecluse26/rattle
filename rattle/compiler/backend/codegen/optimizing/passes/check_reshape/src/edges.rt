@@ -152,33 +152,8 @@ pub fn is_from(origin: Origin, block: Label) -> bool
     }
 }
 
-/// Whether the target stops at `goal`. No proof needs it: it keeps the trap that ends a run which
-/// is not proved.
-fn traps(source: &Func, goal: Origin) -> bool
-    requires { Known source.now }
-{
-    match goal {
-        Origin::Inserted => true,
-        Origin::From { block } => is_stuck(source, block),
-    }
-}
-
-fn is_stuck(f: &Func, from: Label) -> bool
-    requires { Known f.now }
-{
-    let mut at = from;
-    for counter in 0..MAX_STEPS {
-        match step(f, at) {
-            AtOnce::Stuck => return true,
-            AtOnce::Forwards { to } => at = to,
-            AtOnce::NotEmpty => return false,
-        }
-    }
-    false
-}
-
-/// Whether the source, going to `start`, reaches `goal` before it does anything, or both are stuck.
-/// No block meets a goal that has no origin, so then only a stuck source passes.
+/// Whether the source, going to `start`, reaches `goal` before it does anything, or is stuck. The
+/// target may do anything then, so a tidying may drop the test that leads there.
 fn reaches(source: &Func, start: Label, goal: Origin) -> bool
     requires { Known source.now }
     ensures { result ≡ true → Reach (graph source.now) (from goal) start.id }
@@ -189,7 +164,7 @@ fn reaches(source: &Func, start: Label, goal: Origin) -> bool
             return true;
         }
         match step(source, at) {
-            AtOnce::Stuck => return traps(source, goal),
+            AtOnce::Stuck => return true,
             AtOnce::Forwards { to } => at = to,
             AtOnce::NotEmpty => return false,
         }

@@ -96,7 +96,7 @@ fn compile(
         runtime: arguments.runtime(),
     };
     let config = config::of(arguments).keeping_atomics();
-    Ok(proved::build(arguments, program, config, pool)?.unlinked)
+    Ok(proved::build(arguments, program, config, false, pool)?.unlinked)
 }
 
 #[never_panics]

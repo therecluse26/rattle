@@ -50,14 +50,6 @@ edges-first_nonempty = record {
         λ counter-at. counter-at ≤ 40;
 }
 
-abbrev pub edges-is_stuck : goal.edges-is_stuck-given {0}
-edges-is_stuck = record {
-  loop-counter = λ now.
-      loops.Ranged now.counter-initial
-        (λ at. now.counter-initial ≤ now.counter-end → at ≤ now.counter-end) now.counter
-        λ counter-at. counter-at ≤ 40;
-}
-
 abbrev pub edges-one_key : goal.edges-one_key-given {0}
 edges-one_key = record {
   loop-k = λ now.

@@ -16,6 +16,8 @@ Optimizes Mid. A *step* (`src/steps`) builds a new function and keeps it if a ch
 
 The stages from Shape to the last unrolling are optional: one that stops the pass is undone (`stages/optional.rt`, and `stages/holding.rt` for Hold).
 
+In a program that is proved, no run reaches a block that is stuck. So from Rotate on, or in the last tidying of a function without loops, a test that leads to one goes (`cleanup/tidy.rt`). The walks before then have learned from it. Any other program keeps it, and stops there.
+
 Threading jumps takes up to 5 rounds, or 11 for nested branches (`stages/threading.rt`). A round tidies, drops idle loops, walks, flattens diamonds, and then threads the edges that the walk proposed (`steps/round.rt`). The first round also computes what chains of tests pick, and the second turns ladders into switches (`stages/lookups.rt`).
 
 ## Passes with usual names

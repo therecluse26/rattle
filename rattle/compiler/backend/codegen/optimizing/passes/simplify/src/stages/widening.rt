@@ -70,6 +70,8 @@ pub fn optimize_loops(
     if !s.analyses.has_loop() {
         return Ok(());
     }
+    // The walks have learned from these tests, which would keep a loop from being vectorized.
+    s.drops_traps = s.trusts_proofs;
     note_size(f, s);
     for k in 0..BEFORE_HOLDING.len() {
         attempt(BEFORE_HOLDING[k], f, spare, back, s, eq, effort)?;

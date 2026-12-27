@@ -1,11 +1,12 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! A test that leads to a stuck block stays in a program that is not proved, and goes in one that is.
+//! A test that leads to a stuck block stays in a program that is not proved, and goes in one that is,
+//! early enough for its loop to be vectorized.
 
 use ids::Class;
-use machine::Width;
-use mid::{Cond, Func, Term, Test};
+use machine::{Size, Width};
+use mid::{Addr, Base, BinOp, Cond, Func, Index, Inst, Operand, Reg, Term, Test};
 use mid_func::operand::{imm, reg};
 use mid_func::{build, lanes};
 use o3_passes::Tables;
@@ -37,6 +38,97 @@ fn bounded(f: &mut Func, is_flipped: bool) {
     build::end(f, fits, Term::Return { values });
     build::start(f, trap);
     build::end(f, trap, Term::Stuck);
+}
+
+fn apply(f: &mut Func, op: BinOp, s: Size, dst: Reg, rhs: Operand) {
+    let lhs = reg(dst);
+    let line = Inst::Bin {
+        op,
+        s,
+        dst,
+        lhs,
+        rhs,
+    };
+    build::push(f, line);
+}
+
+/// Adds up an array, and is stuck unless each element is below 100.
+fn total(f: &mut Func) {
+    build::clear(f);
+    let (at, left) = (build::fresh(f, Class::Int), build::fresh(f, Class::Int));
+    build::push_result(f, at);
+    build::push_result(f, left);
+    f.params = support::run::from(0, 2);
+    let (sum, x) = (build::fresh(f, Class::Int), build::fresh(f, Class::Int));
+    let (entry, head, turn) = (build::label(f), build::label(f), build::label(f));
+    let (fits, after, trap) = (build::label(f), build::label(f), build::label(f));
+
+    build::start(f, entry);
+    let (dst, src) = (sum, imm(0));
+    build::push(f, Inst::Move { dst, src });
+    build::end(f, entry, Term::Jump { to: head });
+
+    build::start(f, head);
+    let (cond, w, lhs, rhs) = (Cond::Ne, Width::W64, reg(left), imm(0));
+    let test = Test::Int { cond, w, lhs, rhs };
+    let (yes, no) = (turn, after);
+    build::end(f, head, Term::Branch { test, yes, no });
+
+    build::start(f, turn);
+    let (base, index, disp) = (Base::Reg { reg: at }, Index::None, 0);
+    let (w, dst, addr) = (Width::W32, x, Addr { base, index, disp });
+    build::push(f, Inst::Load { w, dst, addr });
+    let (cond, lhs, rhs) = (Cond::Ult, reg(x), imm(100));
+    let test = Test::Int { cond, w, lhs, rhs };
+    let (yes, no) = (fits, trap);
+    build::end(f, turn, Term::Branch { test, yes, no });
+
+    build::start(f, fits);
+    apply(f, BinOp::Add, Size::S32, sum, reg(x));
+    apply(f, BinOp::Add, Size::S64, at, imm(4));
+    apply(f, BinOp::Sub, Size::S64, left, imm(1));
+    build::end(f, fits, Term::Jump { to: head });
+
+    build::start(f, after);
+    let first = f.noperands;
+    build::push_operand(f, reg(sum));
+    let values = support::run::from(first, f.noperands);
+    build::end(f, after, Term::Return { values });
+    build::start(f, trap);
+    build::end(f, trap, Term::Stuck);
+}
+
+fn is_vectorized(f: &Func) -> bool {
+    let mut found = false;
+    for b in 0..f.nblocks {
+        let insts = f.blocks[b].insts;
+        for row in insts.first..insts.first + insts.len {
+            found |= lanes::shows_vector(&f.insts[row as usize]);
+        }
+    }
+    found
+}
+
+fn loop_case(t: &mut Tables, name: &str, trusts: bool) {
+    total(t.function);
+    let effort = Effort {
+        unrolls: true,
+        vectorizes: true,
+        parts_exits: false,
+        unroll_growth: 0,
+    };
+    t.middle.simplify.trust_proofs(trusts);
+    let outcome = simplify(
+        t.function,
+        t.middle.spare,
+        t.middle.saved,
+        t.middle.simplify,
+        t.equations,
+        effort,
+        x64_select::lane_set(),
+    );
+    let holds = matches!(outcome, Outcome::Ok) && is_vectorized(t.function) == trusts;
+    println!("{}: {}", if holds { "ok" } else { "FAILED" }, name);
 }
 
 fn branches(f: &Func) -> u32 {
@@ -75,5 +167,7 @@ fn main() {
         case(t, "an unproved program keeps its test", false, false);
         case(t, "a proved program has no test", true, false);
         case(t, "nor one whose first way is stuck", true, true);
+        loop_case(t, "an unproved loop keeps its test", false);
+        loop_case(t, "a proved loop is vectorized", true);
     }
 }

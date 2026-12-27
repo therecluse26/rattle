@@ -1,12 +1,12 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! A test that leads to a stuck block stays in a program that is not proved, and goes in one that is,
-//! early enough for its loop to be vectorized.
+//! A test that leads to a stuck block stays in a program that is not proved, and goes in one that is:
+//! early enough for its loop to be vectorized, but not before a version that needs it is written.
 
 use check_reshape::{Origin, holds_where_moved};
 use ids::{Class, Label};
-use machine::{Size, Width};
+use machine::{Scale, Size, Width};
 use mid::{Addr, Base, BinOp, Cond, Func, Index, Inst, Operand, Reg, Term, Test};
 use mid_func::operand::{imm, reg};
 use mid_func::{build, lanes};
@@ -99,6 +99,131 @@ fn total(f: &mut Func) {
     build::end(f, trap, Term::Stuck);
 }
 
+/// Where word `at` of a list lies, or the word before it.
+fn word(words: Reg, at: Reg, disp: i32) -> Addr {
+    let scale = Scale::X8;
+    Addr {
+        base: Base::Reg { reg: words },
+        index: Index::Scaled { reg: at, scale },
+        disp,
+    }
+}
+
+fn load(f: &mut Func, dst: Reg, addr: Addr) {
+    let w = Width::W64;
+    build::push(f, Inst::Load { w, dst, addr });
+}
+
+/// Writes the running sum of one list to another, and is stuck past the end of either. The address
+/// and length of each lie in memory, so a version of the loop that holds them saves four loads a turn.
+fn running(f: &mut Func) {
+    build::clear(f);
+    let (to, from) = (build::fresh(f, Class::Int), build::fresh(f, Class::Int));
+    let count = build::fresh(f, Class::Int);
+    for param in [to, from, count] {
+        build::push_result(f, param);
+    }
+    f.params = support::run::from(0, 3);
+    let at = build::fresh(f, Class::Int);
+    let (entry, head, after) = (build::label(f), build::label(f), build::label(f));
+    let (turn, next, fits, trap) = (
+        build::label(f),
+        build::label(f),
+        build::label(f),
+        build::label(f),
+    );
+    let w = Width::W64;
+    let field = |list: Reg, disp: i32| Addr {
+        base: Base::Reg { reg: list },
+        index: Index::None,
+        disp,
+    };
+
+    build::start(f, entry);
+    let (dst, src) = (at, imm(1));
+    build::push(f, Inst::Move { dst, src });
+    build::end(f, entry, Term::Jump { to: head });
+
+    build::start(f, head);
+    let (cond, lhs, rhs) = (Cond::Ult, reg(at), reg(count));
+    let test = Test::Int { cond, w, lhs, rhs };
+    let (yes, no) = (turn, after);
+    build::end(f, head, Term::Branch { test, yes, no });
+
+    for (block, list, yes) in [(turn, from, next), (next, to, fits)] {
+        build::start(f, block);
+        let len = build::fresh(f, Class::Int);
+        load(f, len, field(list, 8));
+        let (cond, lhs, rhs) = (Cond::Ult, reg(at), reg(len));
+        let test = Test::Int { cond, w, lhs, rhs };
+        build::end(
+            f,
+            block,
+            Term::Branch {
+                test,
+                yes,
+                no: trap,
+            },
+        );
+    }
+
+    build::start(f, fits);
+    let (words, sum) = (build::fresh(f, Class::Int), build::fresh(f, Class::Int));
+    let (others, x) = (build::fresh(f, Class::Int), build::fresh(f, Class::Int));
+    load(f, words, field(to, 0));
+    load(f, sum, word(words, at, -8));
+    load(f, others, field(from, 0));
+    load(f, x, word(others, at, 0));
+    apply(f, BinOp::Add, Size::S64, sum, reg(x));
+    let (addr, src) = (word(words, at, 0), reg(sum));
+    build::push(f, Inst::Store { w, addr, src });
+    apply(f, BinOp::Add, Size::S64, at, imm(1));
+    build::end(f, fits, Term::Jump { to: head });
+
+    build::start(f, after);
+    let values = support::run::from(f.noperands, f.noperands);
+    build::end(f, after, Term::Return { values });
+    build::start(f, trap);
+    build::end(f, trap, Term::Stuck);
+}
+
+/// Whether some turn stores a word and loads none, as all it needs is in registers.
+fn holds_words(f: &Func) -> bool {
+    let mut found = false;
+    for b in 0..f.nblocks {
+        let insts = f.blocks[b].insts;
+        let (mut loads, mut stores) = (false, false);
+        for row in insts.first..insts.first + insts.len {
+            loads |= matches!(f.insts[row as usize], Inst::Load { .. });
+            stores |= matches!(f.insts[row as usize], Inst::Store { .. });
+        }
+        found |= stores && !loads;
+    }
+    found
+}
+
+fn versions_case(t: &mut Tables, name: &str, trusts: bool) {
+    running(t.function);
+    let effort = Effort {
+        unrolls: true,
+        vectorizes: true,
+        parts_exits: false,
+        unroll_growth: 0,
+    };
+    t.middle.simplify.trust_proofs(trusts);
+    let outcome = simplify(
+        t.function,
+        t.middle.spare,
+        t.middle.saved,
+        t.middle.simplify,
+        t.equations,
+        effort,
+        x64_select::lane_set(),
+    );
+    let holds = matches!(outcome, Outcome::Ok) && holds_words(t.function);
+    println!("{}: {}", if holds { "ok" } else { "FAILED" }, name);
+}
+
 fn is_vectorized(f: &Func) -> bool {
     let mut found = false;
     for b in 0..f.nblocks {
@@ -186,6 +311,8 @@ fn main() {
         case(t, "nor one whose first way is stuck", true, true);
         loop_case(t, "an unproved loop keeps its test", false);
         loop_case(t, "a proved loop is vectorized", true);
+        versions_case(t, "an unproved loop gets a version that holds words", false);
+        versions_case(t, "and so does a proved one", true);
         guard_case(t, "the check refuses to lose a test", false);
         guard_case(t, "but not in a proved program", true);
     }

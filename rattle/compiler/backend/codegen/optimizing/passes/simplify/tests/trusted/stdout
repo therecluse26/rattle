@@ -3,5 +3,7 @@ ok: a proved program has no test
 ok: nor one whose first way is stuck
 ok: an unproved loop keeps its test
 ok: a proved loop is vectorized
+ok: an unproved loop gets a version that holds words
+ok: and so does a proved one
 ok: the check refuses to lose a test
 ok: but not in a proved program

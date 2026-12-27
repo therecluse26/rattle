@@ -10,7 +10,7 @@ ghost { from RattleLemmas.Results use IfOk };
 
 use crate::branches::{costly, either};
 use crate::motion::carried::Carrying;
-use crate::motion::versions::loops::Wanted;
+use crate::motion::versions::loops::{self, Wanted};
 use crate::sink::packs::late;
 use crate::sink::packs::late::Late;
 use crate::stages::carrying::carry_and_peel;
@@ -70,8 +70,9 @@ pub fn optimize_loops(
     if !s.analyses.has_loop() {
         return Ok(());
     }
-    // The walks have learned from these tests, which would keep a loop from being vectorized.
-    s.drops_traps = s.trusts_proofs;
+    // The walks have learned from these tests, which would keep a loop from being vectorized. But only
+    // a loop with a test gets a version that holds words, so there they stay until it is written.
+    s.drops_traps = s.trusts_proofs && !loops::finds(f, &s.analyses, Wanted::Words);
     note_size(f, s);
     for k in 0..BEFORE_HOLDING.len() {
         attempt(BEFORE_HOLDING[k], f, spare, back, s, eq, effort)?;
@@ -222,6 +223,7 @@ pub fn prepare_loops(
     tidying::sweep_inner(f, s);
     let before = f.nblocks;
     version_loops(f, spare, s, eq, Wanted::Words)?;
+    s.drops_traps = s.trusts_proofs;
     let had_none = f.nblocks == before;
     flatten_map_loops(f, spare, s, eq, effort)?;
     split_and_hold(f, spare, s, eq, had_none)?;

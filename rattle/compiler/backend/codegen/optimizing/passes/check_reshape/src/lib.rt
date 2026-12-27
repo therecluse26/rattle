@@ -107,6 +107,7 @@ fn matches_path_from(
     moved: &[Run],
     block: usize,
     origin: Label,
+    drops_traps: bool,
 ) -> bool
     requires {
         Whole source.now
@@ -131,10 +132,19 @@ fn matches_path_from(
             Matched::UpTo { row: next } => row = next,
             Matched::Differs => return false,
         }
-        if row == end && edges::follows(source, target, origins, term, &target.blocks[block].term) {
+        if row == end
+            && edges::follows(
+                source,
+                target,
+                origins,
+                term,
+                &target.blocks[block].term,
+                drops_traps,
+            )
+        {
             return true;
         }
-        match edges::common_successor(source, term) {
+        match edges::common_successor(source, term, drops_traps) {
             Goes::To { block: next } => at = next,
             Goes::Nowhere => return false,
         }
@@ -161,12 +171,19 @@ pub fn holds(source: &Func, target: &Func, origins: &[Origin]) -> bool
     ensures { result ≡ true → Reshaped (graph source.now) (graph target.now) }
 {
     let none = [Run { first: 0, len: 0 }];
-    holds_where_moved(source, target, origins, &none)
+    holds_where_moved(source, target, origins, &none, false)
 }
 
 /// The same, where `moved` tells for blocks of the source which rows of the target are theirs. An
-/// empty run tells nothing.
-pub fn holds_where_moved(source: &Func, target: &Func, origins: &[Origin], moved: &[Run]) -> bool
+/// empty run tells nothing. With `drops_traps`, the target may go on where the source is stuck, which
+/// is only for a program that is proved. No proof here needs that.
+pub fn holds_where_moved(
+    source: &Func,
+    target: &Func,
+    origins: &[Origin],
+    moved: &[Run],
+    drops_traps: bool,
+) -> bool
     requires { Noted source.now target.now moved.now }
     ensures { result ≡ true → Reshaped (graph source.now) (graph target.now) }
 {
@@ -175,7 +192,7 @@ pub fn holds_where_moved(source: &Func, target: &Func, origins: &[Origin], moved
     }
     for b in 0..target.nblocks {
         if let Origin::From { block } = origins[b] {
-            if !matches_path_from(source, target, origins, moved, b, block) {
+            if !matches_path_from(source, target, origins, moved, b, block, drops_traps) {
                 return false;
             }
         } else if !edges::settles(target, origins, Label { id: b as u32 }) {

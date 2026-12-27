@@ -226,7 +226,8 @@ pub fn keep_if_copied(f: &mut Func, spare: &Func, s: &mut Scratch)
         return;
     }
     let fits = shape::fits_around_rows(spare);
-    let same = fits && check_reshape::holds_where_moved(f, spare, &s.origins, &s.tidy.moved);
+    let same = fits
+        && check_reshape::holds_where_moved(f, spare, &s.origins, &s.tidy.moved, s.drops_traps);
     if note_check(s, Check::WellFormed, fits) {
         replace_if_same(f, spare, s, same);
     }

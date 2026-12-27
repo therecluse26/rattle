@@ -4,7 +4,8 @@
 //! A test that leads to a stuck block stays in a program that is not proved, and goes in one that is,
 //! early enough for its loop to be vectorized.
 
-use ids::Class;
+use check_reshape::{Origin, holds_where_moved};
+use ids::{Class, Label};
 use machine::{Size, Width};
 use mid::{Addr, Base, BinOp, Cond, Func, Index, Inst, Operand, Reg, Term, Test};
 use mid_func::operand::{imm, reg};
@@ -161,6 +162,22 @@ fn case(t: &mut Tables, name: &str, trusts: bool, is_flipped: bool) {
     println!("{}: {}", if holds { "ok" } else { "FAILED" }, name);
 }
 
+/// Offers the check a function that lost its test.
+fn guard_case(t: &mut Tables, name: &str, trusts: bool) {
+    bounded(t.function, false);
+    let target = &mut t.middle.spare;
+    bounded(target, false);
+    if let Term::Branch { yes, .. } = target.blocks[0].term {
+        target.blocks[0].term = Term::Jump { to: yes };
+    }
+    let origins = [0, 1, 2].map(|id| Origin::From {
+        block: Label { id },
+    });
+    let none = [support::run::from(0, 0)];
+    let holds = holds_where_moved(t.function, target, &origins, &none, trusts) == trusts;
+    println!("{}: {}", if holds { "ok" } else { "FAILED" }, name);
+}
+
 fn main() {
     if let Some(mut tables) = o3_worker::zeroed::tables() {
         let t = &mut tables.passes;
@@ -169,5 +186,7 @@ fn main() {
         case(t, "nor one whose first way is stuck", true, true);
         loop_case(t, "an unproved loop keeps its test", false);
         loop_case(t, "a proved loop is vectorized", true);
+        guard_case(t, "the check refuses to lose a test", false);
+        guard_case(t, "but not in a proved program", true);
     }
 }

@@ -14,6 +14,7 @@ printing_test(
         "//compiler/backend/codegen/optimizing/ir/mid",
         "//compiler/backend/codegen/optimizing/ir/mid_func",
         "//compiler/backend/codegen/optimizing/ir/refusal",
+        "//compiler/backend/codegen/optimizing/passes/check_reshape",
         "//compiler/backend/codegen/optimizing/passes/simplify",
         "//compiler/backend/codegen/optimizing/passes:o3_passes",
         "//compiler/backend/codegen/optimizing/support",

@@ -152,9 +152,35 @@ pub fn is_from(origin: Origin, block: Label) -> bool
     }
 }
 
-/// Whether the source, going to `start`, reaches `goal` before it does anything, or is stuck. The
-/// target may do anything then, so a tidying may drop the test that leads there.
-fn reaches(source: &Func, start: Label, goal: Origin) -> bool
+/// Whether the target stops at `goal`. No proof needs it: it keeps the trap that ends a run which
+/// is not proved.
+fn traps(source: &Func, goal: Origin) -> bool
+    requires { Known source.now }
+{
+    match goal {
+        Origin::Inserted => true,
+        Origin::From { block } => is_stuck(source, block),
+    }
+}
+
+fn is_stuck(f: &Func, from: Label) -> bool
+    requires { Known f.now }
+{
+    let mut at = from;
+    for counter in 0..MAX_STEPS {
+        match step(f, at) {
+            AtOnce::Stuck => return true,
+            AtOnce::Forwards { to } => at = to,
+            AtOnce::NotEmpty => return false,
+        }
+    }
+    false
+}
+
+/// Whether the source, going to `start`, reaches `goal` before it does anything, or both are stuck.
+/// No block meets a goal that has no origin, so then only a stuck source passes. With `drops_traps`,
+/// a stuck source passes for any goal.
+fn reaches(source: &Func, start: Label, goal: Origin, drops_traps: bool) -> bool
     requires { Known source.now }
     ensures { result ≡ true → Reach (graph source.now) (from goal) start.id }
 {
@@ -164,7 +190,7 @@ fn reaches(source: &Func, start: Label, goal: Origin) -> bool
             return true;
         }
         match step(source, at) {
-            AtOnce::Stuck => return true,
+            AtOnce::Stuck => return drops_traps || traps(source, goal),
             AtOnce::Forwards { to } => at = to,
             AtOnce::NotEmpty => return false,
         }
@@ -181,13 +207,13 @@ fn cases_fit(term: &Term) -> bool
     }
 }
 
-fn all_reach(source: &Func, term: &Term, goal: Origin) -> bool
+fn all_reach(source: &Func, term: &Term, goal: Origin, drops_traps: bool) -> bool
     requires { Known source.now × CasesFit term.now }
     ensures { result ≡ true → AllReach source.now term.now (from goal) (edge_count term.now) }
 {
     let mut all = true;
     for k in 0..edges(term) {
-        all &= reaches(source, edge(source, term, k), goal);
+        all &= reaches(source, edge(source, term, k), goal, drops_traps);
     }
     all
 }
@@ -208,7 +234,7 @@ fn first_nonempty(source: &Func, from: Label) -> Goes
 }
 
 /// A block that every edge reaches, unless it is stuck first.
-pub fn common_successor(source: &Func, term: &Term) -> Goes
+pub fn common_successor(source: &Func, term: &Term, drops_traps: bool) -> Goes
     requires { Known source.now }
     ensures { Narrows source.now term.now result }
 {
@@ -220,7 +246,7 @@ pub fn common_successor(source: &Func, term: &Term) -> Goes
     }
     for k in 0..edges(term) {
         if let Goes::To { block } = first_nonempty(source, edge(source, term, k)) {
-            if all_reach(source, term, Origin::From { block }) {
+            if all_reach(source, term, Origin::From { block }, drops_traps) {
                 return Goes::To { block };
             }
             return Goes::Nowhere;
@@ -248,7 +274,7 @@ fn rest_reaches(source: &Func, rest: Otherwise, goal: Origin) -> bool
 {
     match rest {
         Otherwise::Stuck => true,
-        Otherwise::Goto { to } => reaches(source, to, goal),
+        Otherwise::Goto { to } => reaches(source, to, goal, false),
     }
 }
 
@@ -272,7 +298,7 @@ fn same_cases(source: &Func, target: &Func, origins: &[Origin], cases: Run, case
         let case = source.cases[(cases.first + k) as usize];
         let case2 = target.cases[(cases2.first + k) as usize];
         let goal = skip_inserted(target, origins, Goes::To { block: case2.to });
-        if case.key != case2.key || !reaches(source, case.to, goal) {
+        if case.key != case2.key || !reaches(source, case.to, goal, false) {
             return false;
         }
     }
@@ -291,7 +317,7 @@ fn other_keys(source: &Func, cases: Run, key: u64, other: Origin) -> bool
 {
     for k in 0..cases.len {
         let case = source.cases[(cases.first + k) as usize];
-        if case.key != key && !reaches(source, case.to, other) {
+        if case.key != key && !reaches(source, case.to, other, false) {
             return false;
         }
     }
@@ -309,7 +335,7 @@ fn one_key(source: &Func, cases: Run, key: u64, taken: Origin, other: Origin) ->
     for k in 0..cases.len {
         let case = source.cases[(cases.first + k) as usize];
         if case.key == key {
-            return reaches(source, case.to, taken);
+            return reaches(source, case.to, taken, false);
         }
     }
     false
@@ -336,7 +362,9 @@ fn to_branch(source: &Func, term: &Term, test2: Test, yes2: Origin, no2: Origin)
 {
     match *term {
         Term::Branch { test, yes, no } => {
-            equal::test(test, test2) && reaches(source, yes, yes2) && reaches(source, no, no2)
+            equal::test(test, test2)
+                && reaches(source, yes, yes2, false)
+                && reaches(source, no, no2, false)
         }
         Term::Switch {
             on,
@@ -354,7 +382,7 @@ fn to_branch(source: &Func, term: &Term, test2: Test, yes2: Origin, no2: Origin)
             _ => false,
         },
         // The target adds a test where the source jumps, and each arm copies the jump's target.
-        Term::Jump { to } => reaches(source, to, yes2) && reaches(source, to, no2),
+        Term::Jump { to } => reaches(source, to, yes2, false) && reaches(source, to, no2, false),
         Term::Return { .. } | Term::Stuck => false,
     }
 }
@@ -412,7 +440,14 @@ fn return_follows(source: &Func, target: &Func, values: Run, term2: &Term) -> bo
     }
 }
 
-pub fn follows(source: &Func, target: &Func, origins: &[Origin], term: &Term, term2: &Term) -> bool
+pub fn follows(
+    source: &Func,
+    target: &Func,
+    origins: &[Origin],
+    term: &Term,
+    term2: &Term,
+    drops_traps: bool,
+) -> bool
     requires { Known source.now × (Known target.now × (target.now.nblocks ≤ length origins.now)) }
     ensures {
         result ≡ true
@@ -430,11 +465,12 @@ pub fn follows(source: &Func, target: &Func, origins: &[Origin], term: &Term, te
     }
     match *term2 {
         Term::Return { .. } => false,
-        Term::Stuck => all_reach(source, term, Origin::Inserted),
+        Term::Stuck => all_reach(source, term, Origin::Inserted, drops_traps),
         Term::Jump { to } => all_reach(
             source,
             term,
             skip_inserted(target, origins, Goes::To { block: to }),
+            drops_traps,
         ),
         Term::Branch { test, yes, no } => {
             let yes2 = skip_inserted(target, origins, Goes::To { block: yes });

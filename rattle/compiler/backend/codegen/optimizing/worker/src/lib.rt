@@ -59,6 +59,12 @@ impl Worker {
         self.profile = profile;
     }
 
+    /// Only for a program whose verdict needs no axiom: the code loses the tests that only a run with a
+    /// false proof would fail.
+    pub fn trust_proofs(&mut self) {
+        self.options.trusts_proofs = true;
+    }
+
     /// What the first of them follows.
     pub fn profile_of(workers: &[Worker]) -> Arc<Profile> {
         match workers.first() {

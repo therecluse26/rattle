@@ -1,0 +1,319 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A test that leads to a stuck block stays in a program that is not proved, and goes in one that is:
+//! early enough for its loop to be vectorized, but not before a version that needs it is written.
+
+use check_reshape::{Origin, holds_where_moved};
+use ids::{Class, Label};
+use machine::{Scale, Size, Width};
+use mid::{Addr, Base, BinOp, Cond, Func, Index, Inst, Operand, Reg, Term, Test};
+use mid_func::operand::{imm, reg};
+use mid_func::{build, lanes};
+use o3_passes::Tables;
+use refusal::Outcome;
+use simplify::{Effort, simplify};
+
+/// Returns its parameter, and is stuck unless that is below 100. `is_flipped` swaps the two ways.
+fn bounded(f: &mut Func, is_flipped: bool) {
+    build::clear(f);
+    let param = build::fresh(f, Class::Int);
+    build::push_result(f, param);
+    f.params = support::run::from(0, 1);
+    let (entry, fits, trap) = (build::label(f), build::label(f), build::label(f));
+
+    build::start(f, entry);
+    let (w, lhs, rhs) = (Width::W64, reg(param), imm(100));
+    let (cond, yes, no) = if is_flipped {
+        (Cond::Uge, trap, fits)
+    } else {
+        (Cond::Ult, fits, trap)
+    };
+    let test = Test::Int { cond, w, lhs, rhs };
+    build::end(f, entry, Term::Branch { test, yes, no });
+
+    build::start(f, fits);
+    let first = f.noperands;
+    build::push_operand(f, reg(param));
+    let values = support::run::from(first, f.noperands);
+    build::end(f, fits, Term::Return { values });
+    build::start(f, trap);
+    build::end(f, trap, Term::Stuck);
+}
+
+fn apply(f: &mut Func, op: BinOp, s: Size, dst: Reg, rhs: Operand) {
+    let lhs = reg(dst);
+    let line = Inst::Bin {
+        op,
+        s,
+        dst,
+        lhs,
+        rhs,
+    };
+    build::push(f, line);
+}
+
+/// Adds up an array, and is stuck unless each element is below 100.
+fn total(f: &mut Func) {
+    build::clear(f);
+    let (at, left) = (build::fresh(f, Class::Int), build::fresh(f, Class::Int));
+    build::push_result(f, at);
+    build::push_result(f, left);
+    f.params = support::run::from(0, 2);
+    let (sum, x) = (build::fresh(f, Class::Int), build::fresh(f, Class::Int));
+    let (entry, head, turn) = (build::label(f), build::label(f), build::label(f));
+    let (fits, after, trap) = (build::label(f), build::label(f), build::label(f));
+
+    build::start(f, entry);
+    let (dst, src) = (sum, imm(0));
+    build::push(f, Inst::Move { dst, src });
+    build::end(f, entry, Term::Jump { to: head });
+
+    build::start(f, head);
+    let (cond, w, lhs, rhs) = (Cond::Ne, Width::W64, reg(left), imm(0));
+    let test = Test::Int { cond, w, lhs, rhs };
+    let (yes, no) = (turn, after);
+    build::end(f, head, Term::Branch { test, yes, no });
+
+    build::start(f, turn);
+    let (base, index, disp) = (Base::Reg { reg: at }, Index::None, 0);
+    let (w, dst, addr) = (Width::W32, x, Addr { base, index, disp });
+    build::push(f, Inst::Load { w, dst, addr });
+    let (cond, lhs, rhs) = (Cond::Ult, reg(x), imm(100));
+    let test = Test::Int { cond, w, lhs, rhs };
+    let (yes, no) = (fits, trap);
+    build::end(f, turn, Term::Branch { test, yes, no });
+
+    build::start(f, fits);
+    apply(f, BinOp::Add, Size::S32, sum, reg(x));
+    apply(f, BinOp::Add, Size::S64, at, imm(4));
+    apply(f, BinOp::Sub, Size::S64, left, imm(1));
+    build::end(f, fits, Term::Jump { to: head });
+
+    build::start(f, after);
+    let first = f.noperands;
+    build::push_operand(f, reg(sum));
+    let values = support::run::from(first, f.noperands);
+    build::end(f, after, Term::Return { values });
+    build::start(f, trap);
+    build::end(f, trap, Term::Stuck);
+}
+
+/// Where word `at` of a list lies, or the word before it.
+fn word(words: Reg, at: Reg, disp: i32) -> Addr {
+    let scale = Scale::X8;
+    Addr {
+        base: Base::Reg { reg: words },
+        index: Index::Scaled { reg: at, scale },
+        disp,
+    }
+}
+
+fn load(f: &mut Func, dst: Reg, addr: Addr) {
+    let w = Width::W64;
+    build::push(f, Inst::Load { w, dst, addr });
+}
+
+/// Writes the running sum of one list to another, and is stuck past the end of either. The address
+/// and length of each lie in memory, so a version of the loop that holds them saves four loads a turn.
+fn running(f: &mut Func) {
+    build::clear(f);
+    let (to, from) = (build::fresh(f, Class::Int), build::fresh(f, Class::Int));
+    let count = build::fresh(f, Class::Int);
+    for param in [to, from, count] {
+        build::push_result(f, param);
+    }
+    f.params = support::run::from(0, 3);
+    let at = build::fresh(f, Class::Int);
+    let (entry, head, after) = (build::label(f), build::label(f), build::label(f));
+    let (turn, next, fits, trap) = (
+        build::label(f),
+        build::label(f),
+        build::label(f),
+        build::label(f),
+    );
+    let w = Width::W64;
+    let field = |list: Reg, disp: i32| Addr {
+        base: Base::Reg { reg: list },
+        index: Index::None,
+        disp,
+    };
+
+    build::start(f, entry);
+    let (dst, src) = (at, imm(1));
+    build::push(f, Inst::Move { dst, src });
+    build::end(f, entry, Term::Jump { to: head });
+
+    build::start(f, head);
+    let (cond, lhs, rhs) = (Cond::Ult, reg(at), reg(count));
+    let test = Test::Int { cond, w, lhs, rhs };
+    let (yes, no) = (turn, after);
+    build::end(f, head, Term::Branch { test, yes, no });
+
+    for (block, list, yes) in [(turn, from, next), (next, to, fits)] {
+        build::start(f, block);
+        let len = build::fresh(f, Class::Int);
+        load(f, len, field(list, 8));
+        let (cond, lhs, rhs) = (Cond::Ult, reg(at), reg(len));
+        let test = Test::Int { cond, w, lhs, rhs };
+        build::end(
+            f,
+            block,
+            Term::Branch {
+                test,
+                yes,
+                no: trap,
+            },
+        );
+    }
+
+    build::start(f, fits);
+    let (words, sum) = (build::fresh(f, Class::Int), build::fresh(f, Class::Int));
+    let (others, x) = (build::fresh(f, Class::Int), build::fresh(f, Class::Int));
+    load(f, words, field(to, 0));
+    load(f, sum, word(words, at, -8));
+    load(f, others, field(from, 0));
+    load(f, x, word(others, at, 0));
+    apply(f, BinOp::Add, Size::S64, sum, reg(x));
+    let (addr, src) = (word(words, at, 0), reg(sum));
+    build::push(f, Inst::Store { w, addr, src });
+    apply(f, BinOp::Add, Size::S64, at, imm(1));
+    build::end(f, fits, Term::Jump { to: head });
+
+    build::start(f, after);
+    let values = support::run::from(f.noperands, f.noperands);
+    build::end(f, after, Term::Return { values });
+    build::start(f, trap);
+    build::end(f, trap, Term::Stuck);
+}
+
+/// Whether some turn stores a word and loads none, as all it needs is in registers.
+fn holds_words(f: &Func) -> bool {
+    let mut found = false;
+    for b in 0..f.nblocks {
+        let insts = f.blocks[b].insts;
+        let (mut loads, mut stores) = (false, false);
+        for row in insts.first..insts.first + insts.len {
+            loads |= matches!(f.insts[row as usize], Inst::Load { .. });
+            stores |= matches!(f.insts[row as usize], Inst::Store { .. });
+        }
+        found |= stores && !loads;
+    }
+    found
+}
+
+fn versions_case(t: &mut Tables, name: &str, trusts: bool) {
+    running(t.function);
+    let effort = Effort {
+        unrolls: true,
+        vectorizes: true,
+        parts_exits: false,
+        unroll_growth: 0,
+    };
+    t.middle.simplify.trust_proofs(trusts);
+    let outcome = simplify(
+        t.function,
+        t.middle.spare,
+        t.middle.saved,
+        t.middle.simplify,
+        t.equations,
+        effort,
+        x64_select::lane_set(),
+    );
+    let holds = matches!(outcome, Outcome::Ok) && holds_words(t.function);
+    println!("{}: {}", if holds { "ok" } else { "FAILED" }, name);
+}
+
+fn is_vectorized(f: &Func) -> bool {
+    let mut found = false;
+    for b in 0..f.nblocks {
+        let insts = f.blocks[b].insts;
+        for row in insts.first..insts.first + insts.len {
+            found |= lanes::shows_vector(&f.insts[row as usize]);
+        }
+    }
+    found
+}
+
+fn loop_case(t: &mut Tables, name: &str, trusts: bool) {
+    total(t.function);
+    let effort = Effort {
+        unrolls: true,
+        vectorizes: true,
+        parts_exits: false,
+        unroll_growth: 0,
+    };
+    t.middle.simplify.trust_proofs(trusts);
+    let outcome = simplify(
+        t.function,
+        t.middle.spare,
+        t.middle.saved,
+        t.middle.simplify,
+        t.equations,
+        effort,
+        x64_select::lane_set(),
+    );
+    let holds = matches!(outcome, Outcome::Ok) && is_vectorized(t.function) == trusts;
+    println!("{}: {}", if holds { "ok" } else { "FAILED" }, name);
+}
+
+fn branches(f: &Func) -> u32 {
+    let mut count = 0;
+    for b in 0..f.nblocks {
+        count += matches!(f.blocks[b].term, Term::Branch { .. }) as u32;
+    }
+    count
+}
+
+fn case(t: &mut Tables, name: &str, trusts: bool, is_flipped: bool) {
+    bounded(t.function, is_flipped);
+    let effort = Effort {
+        unrolls: false,
+        vectorizes: false,
+        parts_exits: false,
+        unroll_growth: 0,
+    };
+    t.middle.simplify.trust_proofs(trusts);
+    let outcome = simplify(
+        t.function,
+        t.middle.spare,
+        t.middle.saved,
+        t.middle.simplify,
+        t.equations,
+        effort,
+        lanes::NONE,
+    );
+    let holds = matches!(outcome, Outcome::Ok) && branches(t.function) == !trusts as u32;
+    println!("{}: {}", if holds { "ok" } else { "FAILED" }, name);
+}
+
+/// Offers the check a function that lost its test.
+fn guard_case(t: &mut Tables, name: &str, trusts: bool) {
+    bounded(t.function, false);
+    let target = &mut t.middle.spare;
+    bounded(target, false);
+    if let Term::Branch { yes, .. } = target.blocks[0].term {
+        target.blocks[0].term = Term::Jump { to: yes };
+    }
+    let origins = [0, 1, 2].map(|id| Origin::From {
+        block: Label { id },
+    });
+    let none = [support::run::from(0, 0)];
+    let holds = holds_where_moved(t.function, target, &origins, &none, trusts) == trusts;
+    println!("{}: {}", if holds { "ok" } else { "FAILED" }, name);
+}
+
+fn main() {
+    if let Some(mut tables) = o3_worker::zeroed::tables() {
+        let t = &mut tables.passes;
+        case(t, "an unproved program keeps its test", false, false);
+        case(t, "a proved program has no test", true, false);
+        case(t, "nor one whose first way is stuck", true, true);
+        loop_case(t, "an unproved loop keeps its test", false);
+        loop_case(t, "a proved loop is vectorized", true);
+        versions_case(t, "an unproved loop gets a version that holds words", false);
+        versions_case(t, "and so does a proved one", true);
+        guard_case(t, "the check refuses to lose a test", false);
+        guard_case(t, "but not in a proved program", true);
+    }
+}

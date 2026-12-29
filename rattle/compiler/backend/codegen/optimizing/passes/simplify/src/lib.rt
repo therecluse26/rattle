@@ -113,6 +113,10 @@ pub struct Scratch {
     pub went_back: bool,
     /// Whether stores of words that may hold anything may still make earlier stores dead.
     pub keeps_blanks: bool,
+    /// Whether the program is proved, so that no run comes to a block that is stuck.
+    pub trusts_proofs: bool,
+    /// Whether tidying drops the tests that lead to such a block. Walks learn from them until then.
+    pub drops_traps: bool,
     /// Whether the next round of threading ends by peeling the loops that write no memory.
     pub peels_still: bool,
     /// Whether the pass is to stop where a switch only picks numbers, and whether it did.
@@ -128,6 +132,14 @@ impl Scratch {
     {
         self.seeks_tables = seeks;
         self.found_tables = false;
+    }
+
+    /// Has each later `simplify` drop the tests that no run of a proved program fails, or keep them.
+    pub fn trust_proofs(&mut self, trusts: bool)
+        requires { ScratchSized self.old }
+        ensures { ScratchSized self.new }
+    {
+        self.trusts_proofs = trusts;
     }
 
     /// Whether the last `simplify` stopped there.
@@ -186,6 +198,7 @@ where
     s.stopped = false;
     s.went_back = false;
     s.keeps_blanks = true;
+    s.drops_traps = false;
     s.forgotten.seen = 0;
     s.lookup.was_tried = false;
     s.peels_still = effort.unrolls;

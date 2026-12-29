@@ -52,6 +52,7 @@ where
 {
     let set = x64_select::lane_set();
     compose_lanes(function, middle.spare, &set);
+    middle.simplify.trust_proofs(options.trusts_proofs);
     middle.simplify.seek_tables(true);
     simplify_function(function, options, middle, equations, set);
     let columns = look_up_twice(function, options, middle, equations);

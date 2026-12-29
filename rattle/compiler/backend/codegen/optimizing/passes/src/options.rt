@@ -13,6 +13,8 @@ pub struct Options {
     pub splits_live_ranges: bool,
     /// Writes the common last lines of blocks once.
     pub shares_tails: bool,
+    /// Drops the tests that only a run with a false proof would fail.
+    pub trusts_proofs: bool,
 }
 
 impl Options {
@@ -24,6 +26,7 @@ impl Options {
             doubles: true,
             splits_live_ranges: true,
             shares_tails: true,
+            trusts_proofs: false,
         }
     }
 }

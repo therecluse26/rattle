@@ -75,7 +75,14 @@ impl Names {
 
 /// Writes the result to `spare`, the origin of each of its blocks to `origins`, and the rows to
 /// which it copied each block of `f` to `t.moved`.
-pub fn tidy(f: &Func, spare: &mut Func, g: &mut Graph, t: &mut Tables, origins: &mut [Origin])
+pub fn tidy(
+    f: &Func,
+    spare: &mut Func,
+    g: &mut Graph,
+    t: &mut Tables,
+    origins: &mut [Origin],
+    drops_traps: bool,
+)
     requires { Good f.now × Sized spare.old × TidySized t.old × (length origins.old ≡ BLOCKS) }
     ensures {
         Sized spare.new
@@ -85,7 +92,7 @@ pub fn tidy(f: &Func, spare: &mut Func, g: &mut Graph, t: &mut Tables, origins: 
         × Noting f.now spare.new t.new.moved
     }
 {
-    shorten(f, spare, g, &mut t.names);
+    shorten(f, spare, g, &mut t.names, drops_traps);
     edit::begin(f, spare);
     name_chains(spare, g, &mut t.names, origins, false);
     name_chains(spare, g, &mut t.names, origins, true);
@@ -108,7 +115,7 @@ fn forget(f: &Func, moved: &mut [Run])
 }
 
 /// Simplifies the terminators and computes their graph, using `spare` as a temporary function.
-fn shorten(f: &Func, spare: &mut Func, g: &mut Graph, t: &mut Names)
+fn shorten(f: &Func, spare: &mut Func, g: &mut Graph, t: &mut Names, drops_traps: bool)
     requires { Good f.now × Sized spare.old × Renames t.old }
     ensures {
         Sized spare.new
@@ -121,7 +128,7 @@ fn shorten(f: &Func, spare: &mut Func, g: &mut Graph, t: &mut Names)
     build::clear(spare);
     edit::name_blocks(f, spare);
     for b in 0..f.nblocks {
-        t.terms[b] = shortened(f, spare, f.blocks[b].term);
+        t.terms[b] = shortened(f, spare, f.blocks[b].term, drops_traps);
         spare.blocks[b].term = t.terms[b];
         t.closed[b] = leads_far(f, &f.blocks[b].term, &t.terms[b]);
     }
@@ -175,7 +182,7 @@ pub fn is_stuck(f: &Func, b: Label) -> bool
     }
 }
 
-fn shortened(f: &Func, spare: &mut Func, term: Term) -> Term
+fn shortened(f: &Func, spare: &mut Func, term: Term, drops_traps: bool) -> Term
     requires {
         Good f.now
         × Sized spare.old
@@ -189,12 +196,14 @@ fn shortened(f: &Func, spare: &mut Func, term: Term) -> Term
     match term {
         Term::Return { .. } | Term::Stuck => term,
         Term::Jump { to } => jump(f, past_empty(f, to)),
-        Term::Branch { test, yes, no } => branch(f, test, past_empty(f, yes), past_empty(f, no)),
+        Term::Branch { test, yes, no } => {
+            branch(f, test, past_empty(f, yes), past_empty(f, no), drops_traps)
+        }
         Term::Switch {
             on,
             cases,
             otherwise,
-        } => switch(f, spare, on, cases, otherwise),
+        } => switch(f, spare, on, cases, otherwise, drops_traps),
     }
 }
 
@@ -209,19 +218,29 @@ fn jump(f: &Func, to: Label) -> Term
     }
 }
 
-/// A branch to a stuck block stays, so that a run that is not proved stops there.
-fn branch(f: &Func, test: Test, yes: Label, no: Label) -> Term
+/// A branch to a stuck block stays, so that a run that is not proved stops there, unless the caller
+/// says that the program is proved.
+fn branch(f: &Func, test: Test, yes: Label, no: Label, drops_traps: bool) -> Term
     requires { Good f.now × Goes f.now.nblocks yes × Goes f.now.nblocks no }
     ensures { ((c : ℕ) → TermOk f.now.nblocks c f.now.noperands result) × (case_count result ≡ 0) }
 {
-    if yes.id == no.id {
+    if yes.id == no.id || drops_traps && is_stuck(f, no) {
         jump(f, yes)
+    } else if drops_traps && is_stuck(f, yes) {
+        jump(f, no)
     } else {
         Term::Branch { test, yes, no }
     }
 }
 
-fn switch(f: &Func, spare: &mut Func, on: Reg, cases: Run, otherwise: Otherwise) -> Term
+fn switch(
+    f: &Func,
+    spare: &mut Func,
+    on: Reg,
+    cases: Run,
+    otherwise: Otherwise,
+    drops_traps: bool,
+) -> Term
     requires {
         Good f.now
         × Sized spare.old
@@ -255,7 +274,7 @@ fn switch(f: &Func, spare: &mut Func, on: Reg, cases: Run, otherwise: Otherwise)
     }
     match apart_from(spare, cases, rest) {
         Apart::None => jump(f, rest),
-        Apart::One { case } => branch(f, equals(on, case.key), case.to, rest),
+        Apart::One { case } => branch(f, equals(on, case.key), case.to, rest, drops_traps),
         Apart::Others => Term::Switch {
             on,
             cases,

@@ -137,17 +137,21 @@ where
         limits: verdict.limits(),
         runtime: config,
     };
-    let built = build(arguments, program, config::of_whole_build(arguments), pool)?;
+    // Where proofs may use axioms, the tests stay, in case one is false.
+    let is_proved = verdict.axioms().is_empty();
+    let config = config::of_whole_build(arguments);
+    let built = build(arguments, program, config, is_proved, pool)?;
     Ok(built.bytes)
 }
 
-/// Builds the program, and prints the build's notes.
+/// Builds the program, and prints the build's notes. `is_proved` is for a verdict that needs no axiom.
 #[never_panics]
 #[unconfined]
 pub fn build<level l>(
     arguments: &Arguments<'_>,
     program: Program<'_>,
     config: Config,
+    is_proved: bool,
     pool: &Pool,
 ) -> Result<Built, String>
 where
@@ -156,6 +160,11 @@ where
     ensures { IfOk result λ it. Builds program it.bytes }
 {
     let mut workers = config::workers(arguments, config, pool)?;
+    if is_proved {
+        for worker in workers.iter_mut() {
+            worker.trust_proofs();
+        }
+    }
     let built = worded(
         arguments,
         backend::build(program, config, &mut workers, pool),
